@@ -1,0 +1,13 @@
+.venv/
+venv/
+__pycache__/
+*.pyc
+.DS_Store
+
+# model bundle, ~40 MB, downloaded by each person (see README)
+hand_landmarker.task
+
+# dataset and weights
+data/
+runs/
+*.pt
