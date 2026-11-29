@@ -1,311 +1,190 @@
-"""Live nail polish try-on from the webcam.
+"""Live nail polish using image segmentation and motion-compensated tracking.
 
-    python nail_live.py              webcam
-    python nail_live.py <clip.mp4>   a recorded clip, for testing
-    python nail_live.py <clip> 120   headless: 120 frames to live_test.mp4
-
-Keys: 1-6 color, m finish, t method, f facing, o outline, space pause,
-r record, q quit.
-
-Two things make this look like a product rather than a demo, and both are
-about time rather than accuracy:
-
-  SEG_EVERY   1 segments every frame. Raise it to 2 or 3 on a slow machine:
-              the cached mask covers the gap, at the cost of lagging a
-              moving hand.
-  smoothing   A mask computed independently per frame jitters, and the jitter
-              reads as flickering color. Landmarks are smoothed with an
-              exponential moving average and each nail's mask is averaged
-              over the last few frames.
-  holding     Nails do not disappear; detections do. When a hand is missed
-              for a frame or two its last position is reused rather than the
-              color popping off.
+python nail_live.py
+python nail_live.py clip.mp4
+python nail_live.py clip.mp4 120 --output live_test.mp4
 """
-
-import sys
+import argparse
+from collections import deque
+from datetime import datetime
+from pathlib import Path
 import time
-from collections import deque, defaultdict
 
 import cv2
 import numpy as np
 
-import nail_landmarks as nl
-import nail_segment as ns
-import nail_recolor as nr
-
-CAM_INDEX = 0
-CAP_W = 640
-CAP_H = 480
-
-SEG_EVERY = 1
-SMOOTH_POS = 0.55
-MASK_FRAMES = 3
-HOLD_FRAMES = 5
-MOVE_FAST = 9.0
-MIRROR = True
-FACING = 1
-AREA_MIN = 0.06
-AREA_MAX = 0.70
-
-BAR_H = 64
-FPS_OVER = 20
-METHODS = ("refine", "local", "grab")
+from nail_model import NailDetector, MODEL
+from nail_tracking import OpticalMotion, NailTracker, DetectorWorker
+from nail_polish import paint_nails, COLORS, FINISHES
 
 
-def open_source(arg):
-    if arg is None:
-        cap = cv2.VideoCapture(CAM_INDEX)
-        cap.set(cv2.CAP_PROP_FRAME_WIDTH, CAP_W)
-        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, CAP_H)
-        return cap
-    return cv2.VideoCapture(arg)
+def arguments():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('source', nargs='?', help='Video path; omit for webcam')
+    parser.add_argument('frames', nargs='?', type=int, default=0, help='Headless frame limit')
+    parser.add_argument('--camera', type=int, default=0)
+    parser.add_argument('--width', type=int, default=960, help='Maximum processing width')
+    parser.add_argument('--model', type=Path, default=MODEL)
+    parser.add_argument('--confidence', type=float, default=0.45)
+    parser.add_argument('--output', type=Path, help='Record to this path')
+    parser.add_argument('--no-mirror', action='store_true')
+    parser.add_argument('--sync', action='store_true', help='Synchronous inference for reproducible comparisons')
+    args = parser.parse_args()
+    if args.width < 160 or args.frames < 0 or not 0 < args.confidence < 1:
+        parser.error('width must be >=160, frames >=0, and confidence between 0 and 1')
+    return args
 
 
-def smooth_points(old, new, alpha=SMOOTH_POS):
-    """Exponential moving average that gets out of the way when the hand moves.
-
-    Fixed smoothing trades one artifact for another: it removes the jitter of
-    a still hand but lags a moving one, so the color is painted where the nail
-    was rather than where it is. Weighting the new measurement by how far the
-    hand travelled keeps both cases right.
-
-    Returns the smoothed points and how far they moved, in pixels.
-    """
-    if old is None or old.shape != new.shape:
-        return new, 0.0
-
-    moved = float(np.linalg.norm(new - old, axis=1).mean())
-    blend = min(1.0, alpha + moved / MOVE_FAST)
-    return blend * new + (1.0 - blend) * old, moved
-
-
-def shows_nails(pts, handed, facing=1):
-    """True when we are looking at the back of the hand, where the nails are.
-
-    The cross product of the two knuckle vectors is the z component of the
-    palm's normal, so its sign says which side of the hand faces the camera.
-    Which sign means which depends on whether it is a left or a right hand.
-
-    MediaPipe's handedness assumes a mirrored image, the way a selfie camera
-    shows you. Feed it an unmirrored recording and the label comes back
-    inverted, so the webcam is flipped before anything else happens. Press f
-    if the polish appears on a palm instead of on nails.
-    """
-    across = pts[5] - pts[0]
-    down = pts[17] - pts[0]
-    turn = across[0] * down[1] - across[1] * down[0]
-    return (turn > 0) == (handed == "Right") if facing > 0 else (turn > 0) != (handed == "Right")
-
-
-def usable_mask(mask):
-    """Reject a mask that found almost nothing, or most of the crop."""
-    cover = (mask > 0).mean()
-    return AREA_MIN <= cover <= AREA_MAX
-
-
-def average_mask(history):
-    """Mean of the recent crop-space masks, thresholded.
-
-    Crops are normalized, so the same finger lands in the same place in every
-    frame's crop and the masks can simply be averaged.
-    """
-    stack = np.mean([m.astype(np.float32) for m in history], axis=0)
-    return np.uint8(stack > 127) * 255
-
-
-def draw_bar(frame, colors, chosen, finish, method, fps):
-    h, w = frame.shape[:2]
-    cv2.rectangle(frame, (0, h - BAR_H), (w, h), (24, 24, 24), -1)
-
-    box = min(BAR_H - 16, w // (len(colors) + 4))
-    for i, (name, bgr) in enumerate(colors):
-        x = 12 + i * (box + 10)
-        y = h - BAR_H + 8
-        cv2.rectangle(frame, (x, y), (x + box, y + box), bgr, -1)
+def toolbar(image, chosen, finish, fps, inference_ms, count, paused):
+    h, w = image.shape[:2]
+    shown = cv2.copyMakeBorder(image, 0, 92, 0, 0, cv2.BORDER_CONSTANT, value=(24,24,24))
+    box = min(42, max(15, (w-24)//len(COLORS)-8))
+    for i, (name, color) in enumerate(COLORS):
+        x = 12+i*(box+8)
+        cv2.rectangle(shown, (x,h+9), (x+box,h+42), color, -1)
         if i == chosen:
-            cv2.rectangle(frame, (x - 3, y - 3), (x + box + 3, y + box + 3), (255, 255, 255), 2)
-        cv2.putText(frame, str(i + 1), (x + 4, y + box - 6),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.4, (255, 255, 255), 1)
+            cv2.rectangle(shown, (x-2,h+7), (x+box+2,h+44), (255,255,255), 2)
+        cv2.putText(shown, str(i+1), (x+5,h+31), cv2.FONT_HERSHEY_SIMPLEX,.45,(255,255,255),1)
+    status = f'{COLORS[chosen][0]} | {FINISHES[finish][0]} | {fps:.0f} fps | {count} nails'
+    if paused:
+        status += ' | paused'
+    cv2.putText(shown,status,(12,h+62),cv2.FONT_HERSHEY_SIMPLEX,.42,(240,240,240),1)
+    cv2.putText(shown,'1-6 color  m finish  o outline  p original  space pause  r record  q quit',
+                (12,h+82),cv2.FONT_HERSHEY_SIMPLEX,.36,(190,190,190),1)
+    return shown, box
 
-    text = f"{colors[chosen][0]}  {finish}  {method}  {fps:.0f} fps"
-    cv2.putText(frame, text, (12 + len(colors) * (box + 10) + 10, h - BAR_H // 2 + 6),
-                cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 1)
-    return frame
 
-
-def swatch_hit(x, y, frame_shape, count):
-    h, w = frame_shape[:2]
-    if y < h - BAR_H:
-        return None
-    box = min(BAR_H - 16, w // (count + 4))
-    i = (x - 12) // (box + 10)
-    return int(i) if 0 <= i < count else None
+def make_writer(path, fps, shape):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    writer = cv2.VideoWriter(str(path),cv2.VideoWriter_fourcc(*'mp4v'),fps,(shape[1],shape[0]))
+    if not writer.isOpened():
+        raise RuntimeError(f'Could not create recording: {path}')
+    return writer
 
 
 def main():
-    args = [a for a in sys.argv[1:]]
-    source = args[0] if len(args) > 0 else None
-    headless = int(args[1]) if len(args) > 1 else 0
-
-    cap = open_source(source)
+    args = arguments()
+    # Fail clearly before opening the camera if the model/runtime is missing.
+    detector = NailDetector(args.model,args.confidence)
+    cap = cv2.VideoCapture(args.source if args.source else args.camera)
+    if not args.source:
+        cap.set(cv2.CAP_PROP_FRAME_WIDTH,args.width)
+        cap.set(cv2.CAP_PROP_FRAME_HEIGHT,round(args.width*.75))
+        cap.set(cv2.CAP_PROP_BUFFERSIZE,1)
     if not cap.isOpened():
-        raise SystemExit(f"could not open {'the webcam' if source is None else source}")
-
-    landmarker = nl.make_landmarker(nl.MODEL)
-    pooled = (ns.hs_histo(ns.load_patches("nail")),
-              ns.hs_histo(ns.load_patches("skin")),
-              ns.gauss_model(ns.load_patches("skin")))
-
-    chosen = 0
-    finish_at = 1
-    method_at = 0
-    outline = False
-    paused = False
-    facing = FACING
+        raise SystemExit('Could not open video/camera. Check the path, camera index, and camera permission.')
+    input_fps = cap.get(cv2.CAP_PROP_FPS)
+    if not np.isfinite(input_fps) or input_fps <= 0:
+        input_fps = 30.0
+    synchronous = args.sync or args.frames > 0
+    worker = None if synchronous else DetectorWorker(detector)
+    tracker, motion = NailTracker(), OpticalMotion()
+    chosen, finish = 0, 1
+    outline = original = paused = False
     writer = None
-
-    tracks = {}
-    masks = defaultdict(lambda: deque(maxlen=MASK_FRAMES))
-    times = deque(maxlen=FPS_OVER)
     count = 0
-
-    state = {"click": None}
-
-    def on_mouse(event, x, y, flags, param):
-        if event == cv2.EVENT_LBUTTONDOWN:
-            state["click"] = (x, y)
-
-    if headless == 0:
-        cv2.namedWindow("nail try-on")
-        cv2.setMouseCallback("nail try-on", on_mouse)
-
-    while True:
-        start = time.time()
-
-        if not paused:
-            ok, frame = cap.read()
-            if not ok:
+    times = deque(maxlen=30)
+    last_wall = time.perf_counter()
+    inference_ms = 0
+    click = {'xy':None}
+    frame = None
+    try:
+        if not args.frames:
+            cv2.namedWindow('nail try-on',cv2.WINDOW_AUTOSIZE)
+            def on_mouse(event,x,y,flags,param):
+                if event == cv2.EVENT_LBUTTONDOWN:
+                    click['xy'] = (x,y)
+            cv2.setMouseCallback('nail try-on',on_mouse)
+        while True:
+            if not paused:
+                ok, frame = cap.read()
+                if not ok:
+                    break
+                if not args.source and not args.no_mirror:
+                    frame = cv2.flip(frame,1)
+                if frame.shape[1] > args.width:
+                    frame = cv2.resize(frame,(args.width,round(frame.shape[0]*args.width/frame.shape[1])))
+                count += 1
+                wall = time.perf_counter()
+                # Offline validation uses video time, not the speed of the test machine.
+                stamp = count/input_fps if args.frames else wall
+                movement = motion.update(frame)
+                tracker.advance(count,stamp,movement)
+                if synchronous:
+                    start = time.perf_counter()
+                    detections = detector.detect_live(frame)
+                    inference_ms = (time.perf_counter()-start)*1000
+                    tracker.incorporate(detections,count,stamp,stamp)
+                else:
+                    result = worker.poll()
+                    if result is not None:
+                        source_id,source_time,detections,elapsed = result
+                        tracker.incorporate(detections,source_id,source_time,stamp)
+                        inference_ms = elapsed*1000
+                    worker.submit(count,stamp,frame)
+                times.append(time.perf_counter()-last_wall)
+                last_wall = time.perf_counter()
+            masks = tracker.masks(stamp)
+            shown = frame.copy() if original else paint_nails(frame,masks,COLORS[chosen][1],FINISHES[finish][1])
+            if outline:
+                for mask, _ in masks:
+                    contours,_ = cv2.findContours(np.uint8(mask>.5),cv2.RETR_EXTERNAL,cv2.CHAIN_APPROX_SIMPLE)
+                    cv2.drawContours(shown,contours,-1,(0,255,0),1)
+            fps = 1/max(1e-6,float(np.mean(times))) if times else 0
+            shown, box = toolbar(shown,chosen,finish,fps,inference_ms,len(masks),paused)
+            if writer is None and (args.output is not None or args.frames):
+                path = args.output or Path('live_test.mp4')
+                writer = make_writer(path,input_fps,shown.shape)
+                print(f'Recording: {path}')
+            if writer is not None and not paused:
+                writer.write(shown)
+            if args.frames:
+                if count >= args.frames:
+                    break
+                continue
+            cv2.imshow('nail try-on',shown)
+            key = cv2.waitKey(15 if paused else 1) & 0xFF
+            if click['xy'] is not None:
+                x,y = click['xy']
+                for i in range(len(COLORS)):
+                    if 12+i*(box+8) <= x <= 12+i*(box+8)+box and frame.shape[0]+9 <= y <= frame.shape[0]+42:
+                        chosen = i
+                click['xy'] = None
+            if key == ord('q'):
                 break
-            # a 1080p camera costs three times the work for no visible gain
-            if source is None and MIRROR:
-                frame = cv2.flip(frame, 1)
-            if frame.shape[1] > CAP_W:
-                frame = cv2.resize(frame, (CAP_W, round(frame.shape[0] * CAP_W / frame.shape[1])))
-            count += 1
-
-        h, w = frame.shape[:2]
-        found = nl.detect_named(landmarker, frame)
-
-        facing_up = [(name, nl.hand_points(hand, w, h)) for name, hand in found]
-        facing_up = [(name, pts) for name, pts in facing_up if shows_nails(pts, name, facing)]
-
-        # a hand turned away is not a missed detection, it is a hand with no
-        # nails in view, so the hold does not apply and the tracks go at once
-        if len(found) > 0 and len(facing_up) == 0:
-            tracks.clear()
-            masks.clear()
-
-        seen = set()
-        for name, pts in facing_up:
-            smoothed, moved = smooth_points(tracks.get(name, {}).get("pts"), pts)
-            tracks[name] = {"pts": smoothed, "missing": 0}
-            seen.add(name)
-
-            # a mask from before a fast movement no longer lines up with the nail
-            if moved > MOVE_FAST:
-                for entry in nl.NAILS:
-                    masks.pop((name, entry[0]), None)
-
-        for name in list(tracks):
-            if name not in seen:
-                tracks[name]["missing"] += 1
-                if tracks[name]["missing"] > HOLD_FRAMES:
-                    del tracks[name]
-
-        live = [t["pts"] for t in tracks.values()]
-        skin = ns.frame_skin_model(frame, live) if len(live) > 0 else None
-        models = (pooled[0], pooled[1], pooled[2], skin)
-        method = METHODS[method_at]
-
-        whole = np.zeros((h, w), dtype=np.uint8)
-        for name, track in tracks.items():
-            for finger, tip, center, ang, samp_w in nl.nail_poses(track["pts"]):
-                key = (name, finger)
-                if count % SEG_EVERY == 0 or len(masks[key]) == 0:
-                    crop = nl.extract_crop(frame, center, ang, samp_w)
-                    fresh = ns.segment(crop, models, method)
-                    if usable_mask(fresh):
-                        masks[key].append(fresh)
-
-                if len(masks[key]) > 0:
-                    nl.mask_to_frame(average_mask(masks[key]), center, ang, samp_w, frame.shape, whole)
-
-        gain = nr.FINISHES[finish_at][1]
-        shown = nr.recolor(frame, whole, nr.COLORS[chosen][1], gain)
-
-        if outline:
-            edges, _ = cv2.findContours(whole, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-            cv2.drawContours(shown, edges, -1, (0, 255, 0), 1)
-
-        times.append(time.time() - start)
-        fps = 1.0 / max(float(np.mean(times)), 1e-6)
-        shown = draw_bar(shown, nr.COLORS, chosen, nr.FINISHES[finish_at][0], method, fps)
-
+            if ord('1') <= key <= ord('6'):
+                chosen = key-ord('1')
+            elif key == ord('m'):
+                finish = (finish+1)%len(FINISHES)
+            elif key == ord('o'):
+                outline = not outline
+            elif key == ord('p'):
+                original = not original
+            elif key == ord(' '):
+                paused = not paused
+                if not paused:
+                    # Pause is not evidence that an unseen nail persisted for minutes.
+                    tracker.reset(min_source_id=count+1)
+                    motion.previous = None
+            elif key == ord('r'):
+                if writer is not None:
+                    writer.release()
+                    writer = None
+                    args.output = None
+                    print('Recording stopped')
+                else:
+                    path = Path('recordings')/datetime.now().strftime('nails_%Y%m%d_%H%M%S.mp4')
+                    writer = make_writer(path,input_fps,shown.shape)
+                    print(f'Recording: {path}')
+    finally:
+        if worker is not None:
+            worker.close()
         if writer is not None:
-            writer.write(shown)
-
-        if headless > 0:
-            if writer is None:
-                writer = cv2.VideoWriter("live_test.mp4", cv2.VideoWriter_fourcc(*"mp4v"),
-                                         20.0, (shown.shape[1], shown.shape[0]))
-            if count >= headless:
-                break
-            continue
-
-        cv2.imshow("nail try-on", shown)
-
-        if state["click"] is not None:
-            hit = swatch_hit(state["click"][0], state["click"][1], shown.shape, len(nr.COLORS))
-            if hit is not None:
-                chosen = hit
-            state["click"] = None
-
-        key = cv2.waitKey(1) & 0xFF
-        if key == ord("q"):
-            break
-        elif ord("1") <= key <= ord("9"):
-            pick = key - ord("1")
-            if pick < len(nr.COLORS):
-                chosen = pick
-        elif key == ord("m"):
-            finish_at = (finish_at + 1) % len(nr.FINISHES)
-        elif key == ord("t"):
-            method_at = (method_at + 1) % len(METHODS)
-            masks.clear()
-        elif key == ord("f"):
-            facing = -facing
-            masks.clear()
-            print(f"facing rule flipped to {facing}")
-        elif key == ord("o"):
-            outline = not outline
-        elif key == ord(" "):
-            paused = not paused
-        elif key == ord("r"):
-            if writer is None:
-                writer = cv2.VideoWriter("demo.mp4", cv2.VideoWriter_fourcc(*"mp4v"),
-                                         20.0, (shown.shape[1], shown.shape[0]))
-                print("recording to demo.mp4")
-            else:
-                writer.release()
-                writer = None
-                print("stopped recording")
-
-    if writer is not None:
-        writer.release()
-    cap.release()
-    cv2.destroyAllWindows()
-    print(f"{count} frames, {1.0 / max(float(np.mean(times)), 1e-6):.1f} fps average")
+            writer.release()
+        cap.release()
+        cv2.destroyAllWindows()
+    print(f'{count} frames processed; last inference {inference_ms:.0f} ms')
 
 
-if __name__ == "__main__":
+if __name__ == '__main__':
     main()

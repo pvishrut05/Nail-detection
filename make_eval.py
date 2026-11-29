@@ -25,7 +25,7 @@ import sys
 import cv2
 
 import nail_landmarks as nl
-import nail_live as nv
+import nail_live_legacy as nv
 
 VIDEO_DIR = "../Nail Video"
 OUT_DIR = "eval"
