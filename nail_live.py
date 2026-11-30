@@ -28,31 +28,45 @@ def arguments():
     parser.add_argument('--model', type=Path, default=MODEL)
     parser.add_argument('--confidence', type=float, default=0.45)
     parser.add_argument('--output', type=Path, help='Record to this path')
+    parser.add_argument('--opacity', type=float, default=.96, help='Polish coverage, 0 to 1')
     parser.add_argument('--no-mirror', action='store_true')
     parser.add_argument('--sync', action='store_true', help='Synchronous inference for reproducible comparisons')
     args = parser.parse_args()
-    if args.width < 160 or args.frames < 0 or not 0 < args.confidence < 1:
-        parser.error('width must be >=160, frames >=0, and confidence between 0 and 1')
+    if args.width < 160 or args.frames < 0 or not 0 < args.confidence < 1 or not 0 <= args.opacity <= 1:
+        parser.error('width must be >=160, frames >=0, confidence between 0 and 1, and opacity in [0,1]')
     return args
 
 
-def toolbar(image, chosen, finish, fps, inference_ms, count, paused):
+def toolbar(image, chosen, finish, fps, inference_ms, count, paused,
+            recording=False, opacity=.96, original=False):
     h, w = image.shape[:2]
-    shown = cv2.copyMakeBorder(image, 0, 92, 0, 0, cv2.BORDER_CONSTANT, value=(24,24,24))
-    box = min(42, max(15, (w-24)//len(COLORS)-8))
-    for i, (name, color) in enumerate(COLORS):
-        x = 12+i*(box+8)
-        cv2.rectangle(shown, (x,h+9), (x+box,h+42), color, -1)
+    shown = cv2.copyMakeBorder(image, 0, 130, 0, 0, cv2.BORDER_CONSTANT, value=(24,24,28))
+    title = f'{COLORS[chosen][0].title()} / {FINISHES[finish][0]} / {opacity:.0%}'
+    status = 'Original' if original else ('Paused' if paused else (f'{count} nails tracked' if count else 'Looking for nails'))
+    cv2.putText(shown,title,(12,h+24),cv2.FONT_HERSHEY_SIMPLEX,.48,(240,240,245),1,cv2.LINE_AA)
+    if w >= 480:
+        cv2.putText(shown,status,(w-185,h+24),cv2.FONT_HERSHEY_SIMPLEX,.42,(180,185,195),1,cv2.LINE_AA)
+    boxes = []
+    gap, margin = 6, 12
+    cell = max(1,(w-2*margin-gap*(len(COLORS)-1))//len(COLORS))
+    for i,(name,color) in enumerate(COLORS):
+        x0,x1=margin+i*(cell+gap),margin+i*(cell+gap)+cell
+        y0,y1=h+38,h+83
+        boxes.append((x0,y0,x1,y1))
+        cv2.rectangle(shown,(x0,y0),(x1,y1),color,-1)
         if i == chosen:
-            cv2.rectangle(shown, (x-2,h+7), (x+box+2,h+44), (255,255,255), 2)
-        cv2.putText(shown, str(i+1), (x+5,h+31), cv2.FONT_HERSHEY_SIMPLEX,.45,(255,255,255),1)
-    status = f'{COLORS[chosen][0]} | {FINISHES[finish][0]} | {fps:.0f} fps | {count} nails'
-    if paused:
-        status += ' | paused'
-    cv2.putText(shown,status,(12,h+62),cv2.FONT_HERSHEY_SIMPLEX,.42,(240,240,240),1)
-    cv2.putText(shown,'1-6 color  m finish  o outline  p original  space pause  r record  q quit',
-                (12,h+82),cv2.FONT_HERSHEY_SIMPLEX,.36,(190,190,190),1)
-    return shown, box
+            cv2.rectangle(shown,(x0-2,y0-2),(x1+2,y1+2),(245,245,250),2)
+        text=f'{i+1} {name}' if cell>=70 else str(i+1)
+        cv2.putText(shown,text,(x0+5,y0+28),cv2.FONT_HERSHEY_SIMPLEX,.36,(0,0,0),2,cv2.LINE_AA)
+        cv2.putText(shown,text,(x0+5,y0+28),cv2.FONT_HERSHEY_SIMPLEX,.36,(255,255,255),1,cv2.LINE_AA)
+    help_text='m finish   -/+ coverage   p original   o edges   space pause   r record   q quit'
+    if w < 600:
+        help_text='1-6 color / m finish / -+ coverage / r record / q quit'
+    cv2.putText(shown,help_text,(12,h+108),cv2.FONT_HERSHEY_SIMPLEX,.36,(170,175,185),1,cv2.LINE_AA)
+    if recording:
+        cv2.circle(shown,(w-68,h+121),4,(60,60,240),-1)
+        cv2.putText(shown,'REC',(w-57,h+125),cv2.FONT_HERSHEY_SIMPLEX,.35,(100,100,255),1,cv2.LINE_AA)
+    return shown, boxes
 
 
 
@@ -82,6 +96,8 @@ def main():
     inference_ms = 0
     click = {'xy':None}
     frame = None
+    previous_shape = None
+    opacity = args.opacity
     try:
         if not args.frames:
             cv2.namedWindow('nail try-on',cv2.WINDOW_AUTOSIZE)
@@ -102,6 +118,9 @@ def main():
                 wall = time.perf_counter()
                 # Offline validation uses video time, not the speed of the test machine.
                 stamp = count/input_fps if args.frames else wall
+                if previous_shape is not None and previous_shape != frame.shape[:2]:
+                    tracker.reset(min_source_id=count)
+                previous_shape = frame.shape[:2]
                 movement = motion.update(frame)
                 tracker.advance(count,stamp,movement)
                 if synchronous:
@@ -119,13 +138,14 @@ def main():
                 times.append(time.perf_counter()-last_wall)
                 last_wall = time.perf_counter()
             masks = tracker.masks(stamp)
-            shown = frame.copy() if original else paint_nails(frame,masks,COLORS[chosen][1],FINISHES[finish][1])
+            shown = frame.copy() if original else paint_nails(frame,masks,COLORS[chosen][1],FINISHES[finish][1],opacity=opacity)
             if outline:
                 for mask, _ in masks:
                     contours,_ = cv2.findContours(np.uint8(mask>.5),cv2.RETR_EXTERNAL,cv2.CHAIN_APPROX_SIMPLE)
                     cv2.drawContours(shown,contours,-1,(0,255,0),1)
             fps = 1/max(1e-6,float(np.mean(times))) if times else 0
-            shown, box = toolbar(shown,chosen,finish,fps,inference_ms,len(masks),paused)
+            shown, boxes = toolbar(shown,chosen,finish,fps,inference_ms,len(masks),paused,
+                                   recording=writer is not None,opacity=opacity,original=original)
             if writer is None and (args.output is not None or args.frames):
                 path = args.output or Path('live_test.mp4')
                 writer = PairedRecorder(path,input_fps,frame.shape,shown.shape)
@@ -140,14 +160,18 @@ def main():
             key = cv2.waitKey(15 if paused else 1) & 0xFF
             if click['xy'] is not None:
                 x,y = click['xy']
-                for i in range(len(COLORS)):
-                    if 12+i*(box+8) <= x <= 12+i*(box+8)+box and frame.shape[0]+9 <= y <= frame.shape[0]+42:
+                for i,(x0,y0,x1,y1) in enumerate(boxes):
+                    if x0 <= x <= x1 and y0 <= y <= y1:
                         chosen = i
                 click['xy'] = None
-            if key == ord('q'):
+            if key == ord('q') or cv2.getWindowProperty('nail try-on',cv2.WND_PROP_VISIBLE) < 1:
                 break
             if ord('1') <= key <= ord('6'):
                 chosen = key-ord('1')
+            elif key in (ord('+'),ord('=')):
+                opacity=min(1.0,opacity+.05)
+            elif key == ord('-'):
+                opacity=max(0.0,opacity-.05)
             elif key == ord('m'):
                 finish = (finish+1)%len(FINISHES)
             elif key == ord('o'):
@@ -160,6 +184,8 @@ def main():
                     # Pause is not evidence that an unseen nail persisted for minutes.
                     tracker.reset(min_source_id=count+1)
                     motion.previous = None
+                    times.clear()
+                    last_wall = time.perf_counter()
             elif key == ord('r'):
                 if writer is not None:
                     writer.release()

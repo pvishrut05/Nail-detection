@@ -27,6 +27,7 @@ explicit startup error; there is no silent fallback to the old ellipse masks.
 
 - `1`–`6`, or click a swatch: color.
 - `m`: matte / satin / gloss.
+- `-` / `+`: decrease / increase polish coverage (sheer to opaque).
 - `o`: show the actual segmentation contour.
 - `p`: toggle the original image for comparison.
 - Space: pause/resume.
@@ -34,7 +35,8 @@ explicit startup error; there is no silent fallback to the old ellipse masks.
   camera frames in `*_raw.mp4`, and a frame timestamp CSV. Nothing is uploaded.
 - `q`: quit.
 
-The toolbar is below the image, so it no longer covers fingertips. There is no
+The toolbar is below the image, with labelled color swatches, tracking status,
+coverage, and a recording indicator. It does not cover fingertips. There is no
 facing toggle: visible nails can be detected even when fingers curl toward the
 palm. Hidden nails should not be painted.
 
@@ -160,3 +162,27 @@ or feeding its own incorrect predictions back as labels will not fix the error.
 This pass does **not** retrain the weights. Only three labelled development
 images were available, so they were used to compare refinements, not to claim
 held-out accuracy. See VALIDATION.md for the actual observations.
+
+
+## Motion, detail, and appearance pass
+
+- Tracking composes motion coordinates and samples the last confirmed mask once,
+  rather than repeatedly blurring an already-warped mask. Tracks confirmed in the
+  same frame share the motion transform.
+- Duplicate detections are suppressed. Overlapping masks never apply multiple
+  coats to the same pixel, preventing artificial darkening/extra saturation.
+- When nails occupy very few model pixels, occasional focused passes use a
+  larger view of the nail group while retaining surrounding-finger context.
+  These passes may refine existing tracks only. Full-frame searches continue
+  regularly so new hands can be discovered and movement can be recovered.
+- Mask decoding batches prototype multiplication and avoids repeated full-image
+  coordinate-grid allocation. The model and its acquisition threshold are unchanged.
+- Gloss preserves broad reflections from the original nail and combines reflected
+  light in linear RGB. No reflection is drawn onto a uniformly lit nail.
+- Coverage is adjustable using `-` / `+` or `--opacity 0.85` on launch.
+- Closing the preview window exits the app. Resolution changes clear incompatible
+  tracking state, and resuming from pause resets the displayed timing history.
+
+This pass uses existing examples and regression checks. No new footage, training
+images, or dependency installation is required to run it. It does not retrain the
+model or establish perfect accuracy on all hands/poses.

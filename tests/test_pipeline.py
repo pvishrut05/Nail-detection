@@ -30,6 +30,30 @@ def iou(a,b):
 
 
 class TrackingTests(unittest.TestCase):
+    def test_subpixel_motion_does_not_repeatedly_blur_mask(self):
+        tracker=NailTracker()
+        original=np.zeros((160,240),np.float32)
+        cv2.ellipse(original,(95,77),(5,20),0,0,360,1,-1)
+        tracker.incorporate([Detection(original,.9)],0,0,0)
+        naive=original.copy()
+        flow=translation(.25,0)
+        for i in range(1,33):
+            tracker.advance(i,i*.02,flow)
+            naive=flow.warp(naive)
+        expected=translation(8,0).warp(original)
+        actual=tracker.masks(.64)[0][0]
+        self.assertLess(np.abs(actual-expected).mean(),np.abs(naive-expected).mean()*.1)
+
+    def test_duplicate_detection_does_not_create_extra_track(self):
+        tracker=NailTracker()
+        tracker.incorporate([Detection(mask(),.9),Detection(mask(),.8)],1,0,0)
+        self.assertEqual(len(tracker.tracks),1)
+
+    def test_focused_refinement_cannot_start_a_track(self):
+        tracker=NailTracker()
+        tracker.incorporate([Detection(mask(),.95,False)],1,0,0)
+        self.assertEqual(len(tracker.tracks),0)
+
     def test_weak_detection_can_refresh_existing_nail(self):
         tracker=NailTracker()
         tracker.incorporate([Detection(mask(),.9)],1,0,0)
@@ -139,6 +163,24 @@ class TrackingTests(unittest.TestCase):
 
 
 class RenderingTests(unittest.TestCase):
+    def test_duplicate_masks_do_not_apply_polish_twice(self):
+        image=np.full((160,240,3),150,np.uint8)
+        m=mask()
+        one=paint_nails(image,[(m,1)],(46,32,196))
+        two=paint_nails(image,[(m,1),(m,1)],(46,32,196))
+        np.testing.assert_array_equal(one,two)
+
+    def test_zero_coverage_preserves_original(self):
+        image=np.full((160,240,3),150,np.uint8)
+        np.testing.assert_array_equal(image,paint_nails(image,[(mask(),1)],(46,32,196),opacity=0))
+
+    def test_gloss_preserves_real_reflections(self):
+        image=np.full((160,240,3),130,np.uint8)
+        image[55:65,84:107]=240
+        matte=paint_nails(image,[(mask(),1)],(46,32,196),gain=.6)
+        gloss=paint_nails(image,[(mask(),1)],(46,32,196),gain=1.45)
+        self.assertGreater(gloss[58:62,88:103].mean(),matte[58:62,88:103].mean()+10)
+
     def test_surrounding_skin_does_not_change_nail_shading(self):
         m=mask()
         a=np.full((160,240,3),20,np.uint8)
@@ -192,6 +234,18 @@ class WorkerTests(unittest.TestCase):
 
 
 class GeometryTests(unittest.TestCase):
+    def test_focus_only_used_when_nails_need_more_resolution(self):
+        detector=NailDetector.__new__(NailDetector)
+        detector.size=640
+        detector.confidence=.45
+        small=np.zeros((640,640),np.float32)
+        small[200:220,200:220]=1
+        detector.update_focus([Detection(small,.9)],(640,640,3))
+        self.assertIsNotNone(detector.focus_box)
+        large=np.zeros_like(small);large[100:300,100:300]=1
+        detector.update_focus([Detection(large,.9)],(640,640,3))
+        self.assertIsNone(detector.focus_box)
+
     def test_boundary_refinement_preserves_confident_interior(self):
         m=mask()
         image=np.full((160,240,3),160,np.uint8)

@@ -39,3 +39,28 @@ matching frame counts/timestamp rows. This verifies processing/recording, not
 accuracy: the bundled demo already has polish rendered into it.
 
 Real-camera failures still require raw footage and accurate manual outlines.
+
+
+## Third pass
+
+30 regression tests pass, including new tests for repeated subpixel movement,
+duplicate detection suppression, focused-pass acquisition restrictions, overlapping
+paint, zero coverage, real-reflection preservation, and focus gating by nail size.
+
+On a 150-frame synthetic sequence made from the existing project hand image,
+rotation, scale and exposure varied together. Five tracks persisted after warm-up;
+there were no empty frames. This is a regression scenario, not real-camera accuracy.
+
+A cached-inference microbenchmark (40 iterations on the saved project hand image)
+measured median mask decoding at 11.76 ms before and 8.56 ms after batching and
+removing per-nail coordinate grids. It excludes neural-network inference and does
+not imply that the entire application is 27% faster.
+
+Single-frame segmentation outputs on the three development images remained
+unchanged to the reported IoU precision. Focused crops are restricted to small
+nails and can refine existing tracks only; unrestricted focused acquisition was
+rejected because it introduced an extra track in a synthetic motion test.
+
+CoreML acceleration was investigated but could not be validated under this
+session's execution restrictions; it is not enabled. CPU thread counts from 1
+through 6 did not justify changing the existing two-thread configuration.

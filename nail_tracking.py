@@ -65,6 +65,8 @@ class Track:
     last_seen: float
     weak_since: float | None = None
     flow_supported: bool = False
+    anchor: np.ndarray | None = None
+    anchor_id: int = -1
 
 
 class NailTracker:
@@ -75,6 +77,12 @@ class NailTracker:
         self.history = deque(maxlen=24)
         self.min_source_id = 0
         self.acquire_confidence = acquire_confidence
+        self.transforms = {}
+        self.current_frame_id = 0
+
+    def anchor_track(self, track):
+        track.anchor = track.mask.copy()
+        track.anchor_id = self.current_frame_id
 
     def lifetime(self, track):
         # Extra persistence is earned by reliable motion, never by a fixed
@@ -85,13 +93,33 @@ class NailTracker:
         self.tracks.clear()
         self.history.clear()
         self.min_source_id = min_source_id
+        self.transforms.clear()
 
     def advance(self, frame_id, now, motion):
+        self.current_frame_id = frame_id
         self.history.append((frame_id, motion))
+        active_anchors = {track.anchor_id for track in self.tracks.values()}
+        self.transforms = {key: value for key, value in self.transforms.items() if key in active_anchors}
+        if motion is not None:
+            for anchor_id in active_anchors:
+                previous = self.transforms.get(anchor_id)
+                if previous is None:
+                    self.transforms[anchor_id] = (motion.map_x, motion.map_y)
+                else:
+                    self.transforms[anchor_id] = tuple(
+                        cv2.remap(axis, motion.map_x, motion.map_y, cv2.INTER_LINEAR,
+                                  borderMode=cv2.BORDER_CONSTANT, borderValue=-1)
+                        for axis in previous)
         for key, track in list(self.tracks.items()):
             if motion is not None:
                 old_area = np.count_nonzero(track.mask > .5)
-                track.mask = motion.warp(track.mask)
+                if track.anchor is None:
+                    track.anchor = track.mask.copy()
+                mx, my = self.transforms[track.anchor_id]
+                # Compose coordinates, not repeatedly blurred probability masks.
+                # Tracks confirmed together share the same accumulated transform.
+                track.mask = cv2.remap(track.anchor, mx, my, cv2.INTER_LINEAR,
+                                       borderMode=cv2.BORDER_CONSTANT)
                 inside = track.mask > 0.5
                 quality = float(motion.reliable[inside].mean()) if inside.any() else 0.0
                 ratio = np.count_nonzero(inside) / max(old_area, 1)
@@ -127,12 +155,12 @@ class NailTracker:
                         valid = False
                         break
             if valid and np.count_nonzero(mask > 0.5) >= 12:
-                aligned.append(Detection(mask, detection.confidence))
+                aligned.append(Detection(mask, detection.confidence, getattr(detection, 'can_start', True)))
 
         unmatched = set(self.tracks)
         for detection in sorted(aligned, key=lambda d: d.confidence, reverse=True):
             foreground = detection.mask > 0.5
-            weak = detection.confidence < self.acquire_confidence
+            weak = detection.confidence < self.acquire_confidence or not detection.can_start
             best_key, best_iou = None, 0.50 if weak else 0.15
             for key in unmatched:
                 previous = self.tracks[key].mask > 0.5
@@ -154,10 +182,20 @@ class NailTracker:
                 track.last_seen = source_time
                 track.confidence = detection.confidence
                 track.weak_since = None
+                self.anchor_track(track)
                 unmatched.remove(best_key)
             elif not weak:
-                self.tracks[self.next_id] = Track(detection.mask, detection.confidence, source_time)
-                self.next_id += 1
+                # A fragmented duplicate should not create another coat on the
+                # same nail while the original instance is still tracked.
+                duplicate = any(
+                    np.count_nonzero(foreground & (track.mask > .5)) /
+                    max(1, min(np.count_nonzero(foreground), np.count_nonzero(track.mask > .5))) > .65
+                    for track in self.tracks.values())
+                if not duplicate:
+                    track = Track(detection.mask, detection.confidence, source_time)
+                    self.anchor_track(track)
+                    self.tracks[self.next_id] = track
+                    self.next_id += 1
 
     def masks(self, now):
         result = []
