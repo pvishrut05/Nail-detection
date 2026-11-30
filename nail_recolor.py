@@ -17,9 +17,6 @@ reads as gloss; drop it and the nail flattens to matte.
 import cv2
 import numpy as np
 
-import nail_landmarks as nl
-import nail_segment as ns
-
 METHOD = "refine"
 FEATHER = 3.0
 
@@ -88,6 +85,8 @@ def recolor(image, mask, bgr, gain=GAIN_SATIN):
 
 def nail_mask(frame, hands_pts, models, method=METHOD):
     """One mask over the whole frame, covering every nail found in it."""
+    import nail_landmarks as nl
+    import nail_segment as ns
     h, w = frame.shape[:2]
     whole = np.zeros((h, w), dtype=np.uint8)
 
@@ -112,6 +111,8 @@ def fit(image, width):
 
 
 if __name__ == "__main__":
+    import nail_landmarks as nl
+    import nail_segment as ns
     landmarker = nl.make_landmarker(nl.MODEL)
     frame, hands, frame_num, _ = nl.best_frame(nl.SOURCE, nl.FRAME_START, nl.FRAME_COUNT, landmarker)
     if frame is None:

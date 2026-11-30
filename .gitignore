@@ -11,3 +11,9 @@ hand_landmarker.task
 data/
 runs/
 *.pt
+
+models/*.onnx
+
+recordings/
+
+live_test.mp4
