@@ -30,7 +30,8 @@ explicit startup error; there is no silent fallback to the old ellipse masks.
 - `o`: show the actual segmentation contour.
 - `p`: toggle the original image for comparison.
 - Space: pause/resume.
-- `r`: start/stop recording to a timestamped file under `recordings/`.
+- `r`: start/stop paired recording under `recordings/`: polished video, original
+  camera frames in `*_raw.mp4`, and a frame timestamp CSV. Nothing is uploaded.
 - `q`: quit.
 
 The toolbar is below the image, so it no longer covers fingertips. There is no
@@ -53,12 +54,15 @@ Headless processing runs synchronously for repeatability, uses video timestamps,
 and writes every processed frame at the source video's FPS. Interactive use runs
 inference in a worker and follows image motion between results. `--sync` enables
 synchronous interactive inference for comparisons; it will generally feel slower.
-`--output` explicitly selects a recording path and overwrites an existing file.
+`--output` explicitly selects a recording path and overwrites existing output
+files. It also saves a sibling `*_raw.mp4` and timestamp CSV.
 
 Default maximum processing width is 960. `--width 640` reduces rendering/motion
 cost on slower machines. `--confidence 0.55` is more conservative;
 `--confidence 0.35` accepts more uncertain detections and may paint non-nail areas.
-Default confidence is 0.45. `--no-mirror` disables webcam mirroring.
+Default acquisition confidence is 0.45. Predictions down to 0.25 may refresh
+an existing nail only when its outline and size agree; they cannot create new
+paint. This avoids dropping an established nail just because confidence dips. `--no-mirror` disables webcam mirroring.
 
 ## What changed
 
@@ -106,8 +110,8 @@ labelled accuracy study or a test of your actual webcam session.
 
 The model can still miss extremely tight single-nail crops, edge-on nails,
 blurred/occluded fingers, and unusual lighting. It may also produce false
-positives. A missed detection can be bridged for up to 0.55 seconds only while
-motion remains consistent. Persisting forever would eventually paint skin or
+positives. A missed detection can be bridged for up to 0.55 seconds, or 0.9 seconds
+when optical flow is highly reliable and the mask area remains stable. Persisting forever would eventually paint skin or
 background after a hand turns or leaves. The next accuracy step is collecting
 representative raw failures and labels, then evaluating/fine-tuning on a separate
 training split. Performance numbers depend on camera resolution and hardware.
@@ -118,3 +122,41 @@ The previous demo remains available as `python nail_live_legacy.py`.
 See README_LEGACY.md for the original MediaPipe/color-model experiments and
 source-video setup. Their image/evaluation scripts and outputs are preserved.
 See MODEL_CARD.md for model attribution and export details.
+
+
+## Second improvement pass
+
+- Edge-guided refinement smooths coarse model boundaries using the current
+  camera image. It keeps the learned shape prior and rejects large area changes.
+- Matching weaker detections can maintain an existing nail without creating new
+  false-positive paint. Aligned contours are blended more gently to reduce jitter.
+- Optical consistency compensates for bounded global exposure changes.
+- Nail shading is computed from nail pixels only; skin/background brightness can
+  no longer leak into the shading blur. Fine surface texture is preserved.
+- Recording saves raw frames alongside the effect for reproducible failures and
+  future annotation. Run this after making a short recording with `r`:
+
+```bash
+python collect_frames.py recordings/YOUR_RECORDING_raw.mp4 --every 1 --limit 60
+python label_nails.py
+python evaluate_learned.py
+```
+
+`label_nails.py` lets you draw the actual nail areas: left-drag paints,
+right-drag erases, `[`/`]` change brush size, `u` undoes, `n` saves/next,
+and `q` saves/quits. Model predictions are not treated as ground-truth labels.
+
+### Does it need more training?
+
+Possibly. First collect representative failures: bare nails, short nails,
+movement, close-ups, rotated hands, different lighting, and fingers obscuring
+one another. A useful initial experiment could use roughly 100–200 carefully
+labelled, diverse frames from several recording sessions; the required amount
+is not guaranteed. Split by recording/person/session, not adjacent video frames.
+Keep an untouched session for final validation, including no-nail/palm frames.
+Training the existing model on those masks is fine-tuning. Merely adding photos
+or feeding its own incorrect predictions back as labels will not fix the error.
+
+This pass does **not** retrain the weights. Only three labelled development
+images were available, so they were used to compare refinements, not to claim
+held-out accuracy. See VALIDATION.md for the actual observations.

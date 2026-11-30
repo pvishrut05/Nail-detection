@@ -14,6 +14,7 @@ import cv2
 import numpy as np
 
 from nail_model import NailDetector, MODEL
+from nail_recording import PairedRecorder
 from nail_tracking import OpticalMotion, NailTracker, DetectorWorker
 from nail_polish import paint_nails, COLORS, FINISHES
 
@@ -54,13 +55,6 @@ def toolbar(image, chosen, finish, fps, inference_ms, count, paused):
     return shown, box
 
 
-def make_writer(path, fps, shape):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    writer = cv2.VideoWriter(str(path),cv2.VideoWriter_fourcc(*'mp4v'),fps,(shape[1],shape[0]))
-    if not writer.isOpened():
-        raise RuntimeError(f'Could not create recording: {path}')
-    return writer
-
 
 def main():
     args = arguments()
@@ -78,7 +72,7 @@ def main():
         input_fps = 30.0
     synchronous = args.sync or args.frames > 0
     worker = None if synchronous else DetectorWorker(detector)
-    tracker, motion = NailTracker(), OpticalMotion()
+    tracker, motion = NailTracker(acquire_confidence=args.confidence), OpticalMotion()
     chosen, finish = 0, 1
     outline = original = paused = False
     writer = None
@@ -134,10 +128,10 @@ def main():
             shown, box = toolbar(shown,chosen,finish,fps,inference_ms,len(masks),paused)
             if writer is None and (args.output is not None or args.frames):
                 path = args.output or Path('live_test.mp4')
-                writer = make_writer(path,input_fps,shown.shape)
-                print(f'Recording: {path}')
+                writer = PairedRecorder(path,input_fps,frame.shape,shown.shape)
+                print(f'Recording: {path}; raw input: {writer.raw_path}')
             if writer is not None and not paused:
-                writer.write(shown)
+                writer.write(frame,shown,stamp)
             if args.frames:
                 if count >= args.frames:
                     break
@@ -173,9 +167,9 @@ def main():
                     args.output = None
                     print('Recording stopped')
                 else:
-                    path = Path('recordings')/datetime.now().strftime('nails_%Y%m%d_%H%M%S.mp4')
-                    writer = make_writer(path,input_fps,shown.shape)
-                    print(f'Recording: {path}')
+                    path = Path('recordings')/datetime.now().strftime('nails_%Y%m%d_%H%M%S_%f.mp4')
+                    writer = PairedRecorder(path,input_fps,frame.shape,shown.shape)
+                    print(f'Recording: {path}; raw input: {writer.raw_path}')
     finally:
         if worker is not None:
             worker.close()

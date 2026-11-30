@@ -44,7 +44,11 @@ class OpticalMotion:
         inverse = cv2.remap(forward, bx, by, cv2.INTER_LINEAR)
         error = np.linalg.norm(backward + inverse, axis=2)
         old = cv2.remap(self.previous, bx, by, cv2.INTER_LINEAR)
-        difference = np.abs(gray.astype(float) - old.astype(float))
+        difference = gray.astype(np.float32) - old.astype(np.float32)
+        # Camera auto-exposure changes are not object motion/occlusion. Remove
+        # only a bounded global brightness offset before testing local residuals.
+        exposure = np.clip(np.median(difference), -25, 25)
+        difference = np.abs(difference - exposure)
         valid = (error < 1.8) & (difference < 38) & (bx >= 0) & (by >= 0) & (bx < sw-1) & (by < sh-1)
         full = cv2.resize(backward, (w, h))
         x, y = np.meshgrid(np.arange(w, dtype=np.float32), np.arange(h, dtype=np.float32))
@@ -60,15 +64,22 @@ class Track:
     confidence: float
     last_seen: float
     weak_since: float | None = None
+    flow_supported: bool = False
 
 
 class NailTracker:
-    def __init__(self, max_age=0.55):
+    def __init__(self, max_age=0.55, acquire_confidence=0.45):
         self.tracks = {}
         self.next_id = 0
         self.max_age = max_age
         self.history = deque(maxlen=24)
         self.min_source_id = 0
+        self.acquire_confidence = acquire_confidence
+
+    def lifetime(self, track):
+        # Extra persistence is earned by reliable motion, never by a fixed
+        # "hold forever" timer. Semantic confirmation is still required.
+        return max(self.max_age, 0.9) if track.flow_supported else self.max_age
 
     def reset(self, min_source_id=0):
         self.tracks.clear()
@@ -79,15 +90,20 @@ class NailTracker:
         self.history.append((frame_id, motion))
         for key, track in list(self.tracks.items()):
             if motion is not None:
+                old_area = np.count_nonzero(track.mask > .5)
                 track.mask = motion.warp(track.mask)
                 inside = track.mask > 0.5
                 quality = float(motion.reliable[inside].mean()) if inside.any() else 0.0
+                ratio = np.count_nonzero(inside) / max(old_area, 1)
+                track.flow_supported = quality >= .8 and .75 < ratio < 1.35
                 if quality < 0.55:
                     if track.weak_since is None:
                         track.weak_since = now
                 else:
                     track.weak_since = None
-            if (now - track.last_seen > self.max_age or
+            else:
+                track.flow_supported = False
+            if (now - track.last_seen > self.lifetime(track) or
                     (track.weak_since is not None and now - track.weak_since > 0.10) or
                     np.count_nonzero(track.mask > 0.5) < 12):
                 del self.tracks[key]
@@ -116,9 +132,14 @@ class NailTracker:
         unmatched = set(self.tracks)
         for detection in sorted(aligned, key=lambda d: d.confidence, reverse=True):
             foreground = detection.mask > 0.5
-            best_key, best_iou = None, 0.15
+            weak = detection.confidence < self.acquire_confidence
+            best_key, best_iou = None, 0.50 if weak else 0.15
             for key in unmatched:
                 previous = self.tracks[key].mask > 0.5
+                if weak:
+                    ratio = np.count_nonzero(foreground)/max(1, np.count_nonzero(previous))
+                    if not .65 <= ratio <= 1.5:
+                        continue
                 union = np.count_nonzero(foreground | previous)
                 iou = np.count_nonzero(foreground & previous) / max(1, union)
                 if iou > best_iou:
@@ -126,13 +147,15 @@ class NailTracker:
             if best_key is not None:
                 track = self.tracks[best_key]
                 # Blend only agreeing, motion-aligned outlines, never fixed positions.
-                weight = 0.75 if best_iou > 0.55 else 1.0
+                weight = 0.30 if best_iou > 0.75 else (0.55 if best_iou > 0.55 else 1.0)
+                if weak:
+                    weight = min(weight, .20)
                 track.mask = weight * detection.mask + (1 - weight) * track.mask
                 track.last_seen = source_time
                 track.confidence = detection.confidence
                 track.weak_since = None
                 unmatched.remove(best_key)
-            else:
+            elif not weak:
                 self.tracks[self.next_id] = Track(detection.mask, detection.confidence, source_time)
                 self.next_id += 1
 
@@ -140,7 +163,7 @@ class NailTracker:
         result = []
         for track in self.tracks.values():
             age = now - track.last_seen
-            fade = np.clip((self.max_age - age) / 0.15, 0, 1)
+            fade = np.clip((self.lifetime(track) - age) / 0.15, 0, 1)
             result.append((track.mask, float(fade)))
         return result
 

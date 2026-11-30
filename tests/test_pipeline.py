@@ -7,7 +7,7 @@ import cv2
 import numpy as np
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
-from nail_model import Detection, NailDetector
+from nail_model import Detection, NailDetector, refine_probability
 from nail_tracking import Motion, NailTracker, OpticalMotion, DetectorWorker
 from nail_polish import paint_nails
 from evaluate_learned import scores
@@ -30,6 +30,41 @@ def iou(a,b):
 
 
 class TrackingTests(unittest.TestCase):
+    def test_weak_detection_can_refresh_existing_nail(self):
+        tracker=NailTracker()
+        tracker.incorporate([Detection(mask(),.9)],1,0,0)
+        tracker.advance(2,.4,translation(0,0))
+        tracker.incorporate([Detection(mask(),.3)],2,.4,.4)
+        tracker.advance(3,.7,translation(0,0))
+        self.assertEqual(len(tracker.masks(.7)),1)
+        self.assertAlmostEqual(tracker.tracks[0].last_seen,.4)
+
+    def test_weak_detection_cannot_create_new_paint(self):
+        tracker=NailTracker()
+        tracker.incorporate([Detection(mask(),.3)],1,0,0)
+        self.assertEqual(tracker.masks(0),[])
+
+    def test_flow_support_bridges_longer_but_never_forever(self):
+        tracker=NailTracker()
+        tracker.incorporate([Detection(mask(),.9)],1,0,0)
+        tracker.advance(2,.65,translation(0,0))
+        self.assertEqual(len(tracker.masks(.65)),1)
+        tracker.advance(3,1,translation(0,0))
+        self.assertEqual(tracker.masks(1),[])
+
+    def test_weak_wrong_location_does_not_refresh(self):
+        tracker=NailTracker()
+        tracker.incorporate([Detection(mask(),.9)],1,0,0)
+        tracker.incorporate([Detection(translation(80,0).warp(mask()),.3)],2,.4,.4)
+        self.assertEqual(len(tracker.tracks),1)
+        self.assertEqual(tracker.tracks[0].last_seen,0)
+
+    def test_aligned_boundary_jitter_is_damped(self):
+        tracker=NailTracker()
+        tracker.incorporate([Detection(mask(),.9)],1,0,0)
+        tracker.incorporate([Detection(translation(2,0).warp(mask()),.9)],2,.04,.04)
+        self.assertGreater(iou(tracker.tracks[0].mask,mask()),.98)
+
     def test_result_from_before_pause_is_rejected(self):
         tracker=NailTracker()
         tracker.reset(min_source_id=8)
@@ -104,6 +139,15 @@ class TrackingTests(unittest.TestCase):
 
 
 class RenderingTests(unittest.TestCase):
+    def test_surrounding_skin_does_not_change_nail_shading(self):
+        m=mask()
+        a=np.full((160,240,3),20,np.uint8)
+        b=np.full((160,240,3),240,np.uint8)
+        a[m>0]=b[m>0]=150
+        ra=paint_nails(a,[(m,1)],(46,32,196))
+        rb=paint_nails(b,[(m,1)],(46,32,196))
+        np.testing.assert_array_equal(ra[m>0],rb[m>0])
+
     def test_no_color_outside_mask(self):
         image=np.full((160,240,3),150,np.uint8)
         m=mask()
@@ -148,6 +192,14 @@ class WorkerTests(unittest.TestCase):
 
 
 class GeometryTests(unittest.TestCase):
+    def test_boundary_refinement_preserves_confident_interior(self):
+        m=mask()
+        image=np.full((160,240,3),160,np.uint8)
+        image[m>0]=80
+        refined=refine_probability(image,m)
+        self.assertGreater(iou(refined,m),.97)
+        self.assertEqual(float(refined[75,95]),1)
+        self.assertEqual(float(refined[0,0]),0)
     def test_rotated_padded_views_return_original_coordinates(self):
         detector=NailDetector.__new__(NailDetector)
         image=np.zeros((160,240,3),np.uint8)
