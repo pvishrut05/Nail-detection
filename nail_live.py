@@ -44,12 +44,18 @@ HOLD_FRAMES = 5
 MOVE_FAST = 9.0
 MIRROR = True
 FACING = 1
-AREA_MIN = 0.06
-AREA_MAX = 0.70
+# How much of its crop a mask may fill before it is thrown away as a failure.
+# These are not free parameters: measured against the 386 hand-labelled nails,
+# a window of 0.06 to 0.70 rejects 7.3% of correct masks, and a rejected mask
+# is not repainted, so that nail drops its colour for a frame. Hands held
+# close to the camera are what the old upper bound was cutting off, which is
+# exactly when someone is showing their nails. 0.03 to 0.90 rejects 0.8%.
+AREA_MIN = 0.03
+AREA_MAX = 0.90
 
 BAR_H = 64
 FPS_OVER = 20
-METHODS = ("refine", "local", "grab")
+METHODS = ("unet", "refine", "local", "grab")
 
 
 def open_source(arg):
@@ -228,17 +234,31 @@ def main():
         method = METHODS[method_at]
 
         whole = np.zeros((h, w), dtype=np.uint8)
+
+        places = []
+        due = []
+        due_crops = []
         for name, track in tracks.items():
             for finger, tip, center, ang, samp_w in nl.nail_poses(track["pts"]):
                 key = (name, finger)
+                places.append((key, center, ang, samp_w))
                 if count % SEG_EVERY == 0 or len(masks[key]) == 0:
-                    crop = nl.extract_crop(frame, center, ang, samp_w)
-                    fresh = ns.segment(crop, models, method)
-                    if usable_mask(fresh):
-                        masks[key].append(fresh)
+                    due.append(key)
+                    due_crops.append(nl.extract_crop(frame, center, ang, samp_w))
 
-                if len(masks[key]) > 0:
-                    nl.mask_to_frame(average_mask(masks[key]), center, ang, samp_w, frame.shape, whole)
+        # the net takes every nail due this frame in one batch; the classical
+        # methods have nothing to gain from that and go one at a time
+        if len(due_crops) > 0:
+            found = ns.unet_masks(due_crops) if method == "unet" else None
+            if found is None:
+                found = [ns.segment(crop, models, method) for crop in due_crops]
+            for key, mask in zip(due, found):
+                if usable_mask(mask):
+                    masks[key].append(mask)
+
+        for key, center, ang, samp_w in places:
+            if len(masks[key]) > 0:
+                nl.mask_to_frame(average_mask(masks[key]), center, ang, samp_w, frame.shape, whole)
 
         gain = nr.FINISHES[finish_at][1]
         shown = nr.recolor(frame, whole, nr.COLORS[chosen][1], gain)
@@ -303,7 +323,12 @@ def main():
     if writer is not None:
         writer.release()
     cap.release()
-    cv2.destroyAllWindows()
+
+    # no window was opened in headless mode, and tearing one down on a build
+    # of OpenCV without a GUI raises rather than doing nothing
+    if headless == 0:
+        cv2.destroyAllWindows()
+
     print(f"{count} frames, {1.0 / max(float(np.mean(times)), 1e-6):.1f} fps average")
 
 

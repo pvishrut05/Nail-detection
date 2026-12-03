@@ -16,6 +16,9 @@ shows why it is the one worth using.
           image's own edges. The colour model alone gives a blob; this
           gives the nail's outline
 
+A trained net is also available as method "unet" when nail_unet.pt exists,
+but it is not in METHODS and nothing selects it by default.
+
 Every color model is multiplied by an elliptical prior. The crop is cut to
 contain the nail with margin, so its border is background by construction,
 and without that prior the color methods happily label the blanket behind
@@ -39,6 +42,24 @@ SMOOTH = 1.0
 MAHAL_CUT = 2.5
 PRIOR_AXES = 0.80
 PRIOR_OUT = 0.96
+WEIGHTS = "nail_unet.pt"
+
+# Where to cut the network's probability into a mask. 0.5 is the obvious
+# choice and not usually the best one: lower it and the paint reaches further
+# up the cuticle, raise it and it pulls back off the skin. tune_cut.py sweeps
+# it against the held-out labels and prints the value to put here.
+UNET_CUT = 0.50
+TTA_FLIP = True
+
+# How sure the network has to be, averaged over the pixels it chose, before
+# the mask is used at all. A crop holding no nail -- a finger seen edge on, a
+# hand caught mid-turn -- still produces a mask, and that mask is a blob that
+# lands on skin. Confidence separates those cleanly: on the held-out people,
+# masks the network was less than 0.80 sure of scored 0.22 IoU, and the rest
+# scored 0.72. Dropping one is cheap, because the live loop keeps the last
+# few frames of each nail and paints those instead.
+UNET_MIN_CONF = 0.80
+
 BORDER_FRAC = 0.12
 USE_HULL = False
 SEED_ERODE = 3
@@ -188,6 +209,117 @@ def refine_edges(crop, seed):
     return (state == cv2.GC_FGD) | (state == cv2.GC_PR_FGD)
 
 
+_NET = {"model": None, "device": None, "tried": False}
+
+
+def use_weights(path):
+    """Point the net at a different weights file and drop the cached one."""
+    global WEIGHTS
+    WEIGHTS = path
+    _NET["model"] = None
+    _NET["device"] = None
+    _NET["tried"] = False
+
+
+def load_net():
+    """Load the trained net once, and only if someone asks for it.
+
+    Torch is not needed to run any of the classical methods, so it is
+    imported here rather than at the top of the file.
+    """
+    if _NET["tried"]:
+        return _NET["model"]
+    _NET["tried"] = True
+
+    if not os.path.exists(WEIGHTS):
+        return None
+
+    try:
+        import torch
+        from train_unet import UNet
+    except ImportError:
+        print(f"{WEIGHTS} found but torch is missing, falling back to refine")
+        return None
+
+    saved = torch.load(WEIGHTS, map_location="cpu")
+    device = torch.device("mps" if torch.backends.mps.is_available() else "cpu")
+    model = UNet(saved.get("base", 16))
+    model.load_state_dict(saved["state"])
+    model.to(device).eval()
+
+    _NET["model"] = model
+    _NET["device"] = device
+
+    # the file name never changes while several models are compared, so print
+    # something that does: swapping weights and forgetting to is easy
+    import hashlib
+    with open(WEIGHTS, "rb") as handle:
+        stamp = hashlib.md5(handle.read()).hexdigest()[:8]
+    print(f"loaded {WEIGHTS} on {device}  [{stamp}, "
+          f"{os.path.getsize(WEIGHTS) / 1e6:.1f} MB]")
+    return model
+
+
+def unet_probs(crops):
+    """The network's per-pixel nail probability for a whole hand at once."""
+    model = load_net()
+    if model is None or len(crops) == 0:
+        return None
+
+    import torch
+
+    batch = np.stack([cv2.cvtColor(c, cv2.COLOR_BGR2RGB) for c in crops])
+    x = torch.from_numpy(batch).permute(0, 3, 1, 2).float().div(255.0).to(_NET["device"])
+
+    with torch.no_grad():
+        prob = torch.sigmoid(model(x))
+
+        # The crop is normalised for rotation but not for which way the hand
+        # is turned, and the network is a little better on one than the other.
+        # Averaging the frame with its mirror costs one more pass over a batch
+        # of five small crops and steadies the boundary, which is where the
+        # eye looks. Set TTA_FLIP = False to spend the time elsewhere.
+        if TTA_FLIP:
+            mirrored = torch.sigmoid(model(torch.flip(x, dims=[3])))
+            prob = 0.5 * (prob + torch.flip(mirrored, dims=[3]))
+
+        prob = prob.cpu().numpy()[:, 0]
+
+    return prob
+
+
+def unet_masks(crops, cut=None):
+    """Masks for a whole hand at once. Batching matters in the live loop."""
+    prob = unet_probs(crops)
+    if prob is None:
+        return None
+
+    cut = UNET_CUT if cut is None else cut
+    return [mask_from_prob(p, cut) for p in prob]
+
+
+def mask_from_prob(prob, cut=None, floor=None):
+    """One probability map to one mask: cut it, clean it, then trust it or not.
+
+    The cut and the confidence floor are not independent. A lower cut pulls
+    in more uncertain pixels, which drags the mask's mean confidence down and
+    makes the floor reject it. So the two have to be swept together, and
+    tune_cut.py calls this rather than thresholding on its own.
+    """
+    cut = UNET_CUT if cut is None else cut
+    floor = UNET_MIN_CONF if floor is None else floor
+
+    mask = clean_mask(np.uint8(prob > cut) * 255)
+    chosen = mask > 0
+
+    # an empty mask says "no nail here", which is the honest answer for a crop
+    # the network could not read, and leaves the last good one in place
+    if chosen.any() and prob[chosen].mean() < floor:
+        return np.zeros_like(mask)
+
+    return mask
+
+
 def clean_mask(mask, use_hull=None):
     """Open, close, keep the largest blob, then fill it out to its hull."""
     use_hull = USE_HULL if use_hull is None else use_hull
@@ -225,6 +357,11 @@ def segment(crop, models, method):
             raw = grab_cut(crop)
         else:
             raw = mahalanobis(crop, local_gauss) > MAHAL_CUT
+    elif method == "unet":
+        found = unet_masks([crop])
+        if found is None:
+            return segment(crop, models, "refine")
+        return found[0]
     elif method == "refine":
         if local_gauss is None:
             raw = grab_cut(crop)

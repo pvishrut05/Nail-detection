@@ -1,20 +1,20 @@
-"""Pick the evaluation frames and write the condition sheet to fill in.
+"""Pick the frames to label, from both the photos and the videos.
 
-Frames are spread across every clip and only kept where a hand is detected
-with its nails toward the camera, since a frame nobody can label is not worth
-labelling. They are written at the same width the pipeline runs at, so a mask
-drawn on one lines up with what the methods see.
+    python make_eval.py           about 70 frames into eval/frames
+    python make_eval.py 100       100 instead
 
-    python make_eval.py            50 frames into eval/frames
-    python make_eval.py 30         30 instead
+Frames are balanced across the five groups below rather than across files,
+so one group with many files cannot swamp the set. Within a video only
+frames where a hand is detected with its nails toward the camera are kept,
+since a frame nobody can label is not worth labelling.
 
-Then label the nails in eval/frames and save one binary mask per frame into
-eval/masks, with the same file name, white for nail and black for everything
-else. Roboflow's assisted polygon tool is the quickest way; its SAM-based
-labelling is a different model from ours, so it does not bias the comparison.
+Everything is written at EXPORT_W wide. Wider than the 640 the live loop
+runs at, on purpose: a nail is easier to trace accurately at 100 px than at
+55, and train_unet.py throws resolution away again as augmentation, so the
+model still sees the webcam's version.
 
-Fill in the blank columns of eval/conditions.csv as you go. Those columns are
-what turns one average into the table that says where each method breaks.
+Group names carry into the file name and are what make_crops.py and
+evaluate.py split on, so they must not contain an underscore.
 """
 
 import csv
@@ -29,15 +29,56 @@ import nail_live as nv
 
 VIDEO_DIR = "../Nail Video"
 OUT_DIR = "eval"
-WIDTH = 640
+EXPORT_W = 960
 STRIDE = 6
-TOTAL = 50
+TOTAL = 70
 
-COLUMNS = ["file", "clip", "frame", "sharpness", "lighting", "motion", "polish", "pose"]
+# group name -> the files it covers, as glob patterns
+GROUPS = {
+    "photos": ["IMG_*.jpeg", "IMG_*.jpg", "IMG_*.JPG"],
+    "me": ["Video1.*", "Video2.*", "Video3.*", "Video4.*"],
+    "handC": ["Video5.*", "Video6.*"],
+    "handD": ["Video7.*", "Video8.*"],
+    "handE": ["Video9.*"],
+}
+
+COLUMNS = ["file", "group", "source", "frame", "sharpness",
+           "lighting", "motion", "pose", "notes"]
+STILLS = (".jpeg", ".jpg", ".png", ".bmp")
 
 
-def candidates(path, landmarker):
-    """Frames of one clip that a hand is detected in, with nails in view."""
+def shrink(frame):
+    if frame.shape[1] <= EXPORT_W:
+        return frame
+    return cv2.resize(frame, (EXPORT_W, round(frame.shape[0] * EXPORT_W / frame.shape[1])))
+
+
+def nails_in_view(frame, landmarker):
+    """True when a hand is found with the back of it toward the camera."""
+    padded = nl.pad_border(frame, nl.PAD_FRAC)
+    h, w = padded.shape[:2]
+
+    for name, hand in nl.detect_named(landmarker, padded):
+        if nv.shows_nails(nl.hand_points(hand, w, h), name, nv.FACING):
+            return True
+    return False
+
+
+def sharpness(frame):
+    return cv2.Laplacian(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY), cv2.CV_64F).var()
+
+
+def usable_frames(path, landmarker):
+    """(frame number, image, sharpness) for the frames worth labelling."""
+    if path.lower().endswith(STILLS):
+        frame = cv2.imread(path)
+        if frame is None:
+            return []
+        frame = shrink(frame)
+        if not nails_in_view(frame, landmarker):
+            return []
+        return [(0, frame, sharpness(frame))]
+
     cap = cv2.VideoCapture(path)
     found = []
     i = 0
@@ -47,17 +88,9 @@ def candidates(path, landmarker):
         if not ok:
             break
         if i % STRIDE == 0:
-            if frame.shape[1] > WIDTH:
-                frame = cv2.resize(frame, (WIDTH, round(frame.shape[0] * WIDTH / frame.shape[1])))
-
-            hands = nl.detect_named(landmarker, nl.pad_border(frame, nl.PAD_FRAC))
-            h, w = nl.pad_border(frame, nl.PAD_FRAC).shape[:2]
-            facing = [1 for name, hand in hands
-                      if nv.shows_nails(nl.hand_points(hand, w, h), name, nv.FACING)]
-
-            if len(facing) > 0:
-                gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-                found.append((i, frame, cv2.Laplacian(gray, cv2.CV_64F).var()))
+            frame = shrink(frame)
+            if nails_in_view(frame, landmarker):
+                found.append((i, frame, sharpness(frame)))
         i += 1
 
     cap.release()
@@ -65,38 +98,50 @@ def candidates(path, landmarker):
 
 
 def spread(items, count):
+    """Count items spaced evenly through the list, not the first count."""
     if len(items) <= count:
         return items
     step = len(items) / count
     return [items[round(i * step)] for i in range(count)]
 
 
+def files_in(group):
+    found = []
+    for pattern in GROUPS[group]:
+        found += glob.glob(os.path.join(VIDEO_DIR, pattern))
+    return sorted(found)
+
+
 if __name__ == "__main__":
     total = int(sys.argv[1]) if len(sys.argv) > 1 else TOTAL
-
-    clips = sorted(glob.glob(os.path.join(VIDEO_DIR, "*.MP4")) +
-                   glob.glob(os.path.join(VIDEO_DIR, "*.mov")))
-    if len(clips) == 0:
-        raise SystemExit(f"no clips found in {VIDEO_DIR}")
+    per_group = max(1, round(total / len(GROUPS)))
 
     os.makedirs(os.path.join(OUT_DIR, "frames"), exist_ok=True)
     os.makedirs(os.path.join(OUT_DIR, "masks"), exist_ok=True)
 
     landmarker = nl.make_landmarker(nl.MODEL)
-    per_clip = max(1, total // len(clips))
     rows = []
 
-    for path in clips:
-        clip = os.path.basename(path)[:8]
-        picked = spread(candidates(path, landmarker), per_clip)
-        print(f"{clip}: {len(picked)} frames")
+    for group in GROUPS:
+        sources = files_in(group)
+        if len(sources) == 0:
+            print(f"{group}: no files matched, skipping")
+            continue
 
-        for num, frame, sharpness in picked:
-            name = f"{clip}_f{num:04d}.png"
-            cv2.imwrite(os.path.join(OUT_DIR, "frames", name), frame)
-            rows.append({"file": name, "clip": clip, "frame": num,
-                         "sharpness": round(sharpness), "lighting": "",
-                         "motion": "", "polish": "", "pose": ""})
+        per_source = max(1, round(per_group / len(sources)))
+        kept = 0
+
+        for path in sources:
+            stem = os.path.splitext(os.path.basename(path))[0].replace("_", "")
+            for num, frame, sharp in spread(usable_frames(path, landmarker), per_source):
+                name = f"{group}_{stem}f{num:04d}.png"
+                cv2.imwrite(os.path.join(OUT_DIR, "frames", name), frame)
+                rows.append({"file": name, "group": group, "source": stem, "frame": num,
+                             "sharpness": round(sharp), "lighting": "", "motion": "",
+                             "pose": "", "notes": ""})
+                kept += 1
+
+        print(f"{group}: {kept} frames from {len(sources)} file(s)")
 
     sheet = os.path.join(OUT_DIR, "conditions.csv")
     with open(sheet, "w", newline="") as handle:
@@ -104,5 +149,6 @@ if __name__ == "__main__":
         writer.writeheader()
         writer.writerows(rows)
 
-    print(f"\n{len(rows)} frames in {OUT_DIR}/frames, sheet at {sheet}")
-    print("label them into eval/masks with matching names, then run evaluate.py")
+    print(f"\n{len(rows)} frames in {OUT_DIR}/frames at {EXPORT_W} px wide")
+    print(f"condition sheet at {sheet}")
+    print("next: python label_nails.py")

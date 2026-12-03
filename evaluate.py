@@ -33,10 +33,11 @@ import numpy as np
 import nail_landmarks as nl
 import nail_segment as ns
 import nail_recolor as nr
+from make_crops import VAL_CLIPS
 
 EVAL_DIR = "eval"
-METHODS = ("ratio", "gauss", "grab", "local", "refine")
-GROUPS = ("clip", "lighting", "motion", "polish", "pose")
+METHODS = ("ratio", "gauss", "grab", "local", "refine", "unet")
+GROUPS = ("group", "source", "lighting", "motion", "pose")
 
 
 def load_conditions(path):
@@ -116,6 +117,10 @@ if __name__ == "__main__":
             record = {"file": name, "method": method, "iou": iou, "precision": precision,
                       "recall": recall, "found": 1.0 if guess.any() else 0.0, "ms": spent}
             record.update({g: conditions.get(name, {}).get(g, "") for g in GROUPS})
+
+            # the held-out split is by person, and the group is the part of
+            # the file name before the first underscore even without the sheet
+            record["clip"] = record.get("group") or name.split("_")[0]
             records.append(record)
 
         print(f"{name}: scored")
@@ -146,6 +151,29 @@ if __name__ == "__main__":
                      f"{100 * mean([r['found'] for r in mine]):.0f}%",
                      f"{mean([r['ms'] for r in mine]):.0f}"])
     lines.append(table(rows, ["method", "IoU", "precision", "recall", "found", "ms"]))
+
+    held = [r for r in records if r["clip"] in VAL_CLIPS]
+    if len(held) > 0:
+        clips = sorted({r["clip"] for r in held})
+        lines += ["", f"## Held out: {', '.join(clips)}", "",
+                  "The trained methods never saw these clips. Quote this table, not the",
+                  "one above: most frames above come from clips the model trained on.", ""]
+
+        rows = []
+        for method in METHODS:
+            mine = [r for r in held if r["method"] == method]
+            rows.append([method,
+                         f"{mean([r['iou'] for r in mine]):.3f}",
+                         f"{mean([r['precision'] for r in mine]):.3f}",
+                         f"{mean([r['recall'] for r in mine]):.3f}"])
+        lines.append(table(rows, ["method", "IoU", "precision", "recall"]))
+
+        trained = [r for r in records if r["clip"] not in VAL_CLIPS]
+        if len(trained) > 0:
+            gap = (mean([r["iou"] for r in trained if r["method"] == "unet"])
+                   - mean([r["iou"] for r in held if r["method"] == "unet"]))
+            lines += ["", f"unet scores {gap:+.3f} higher on the clips it trained on "
+                          f"than on the held-out ones.", ""]
 
     for group in GROUPS:
         values = sorted({r[group] for r in records if r[group]})

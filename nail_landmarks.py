@@ -12,7 +12,9 @@ import numpy as np
 import mediapipe as mp
 
 MODEL = "hand_landmarker.task"
-SOURCE = "../Nail Video/AC10E0B3-F7E3-4C69-B758-250658283F5B.MP4"
+# the clip the one-frame demos run on, here and in nail_segment.py,
+# nail_recolor.py, tune_crop.py and probe_detect.py
+SOURCE = "../Nail Video/Video1.MOV"
 FRAME_START = 0
 FRAME_COUNT = 90
 

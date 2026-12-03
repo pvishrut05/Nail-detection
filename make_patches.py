@@ -124,8 +124,11 @@ if __name__ == "__main__":
     if not os.path.exists(nl.MODEL):
         raise SystemExit(f"{nl.MODEL} not found. See README.md for the download command.")
 
-    clips = sorted(glob.glob(os.path.join(VIDEO_DIR, "*.MP4")) +
-                   glob.glob(os.path.join(VIDEO_DIR, "*.mov")))
+    # .MOV and .mov both appear in the folder, and a case-sensitive glob
+    # would silently take half the clips
+    wanted = (".mp4", ".mov", ".m4v")
+    clips = sorted(p for p in glob.glob(os.path.join(VIDEO_DIR, "*"))
+                   if p.lower().endswith(wanted))
     if len(clips) == 0:
         raise SystemExit(f"no clips found in {VIDEO_DIR}")
 
@@ -158,6 +161,17 @@ if __name__ == "__main__":
 
     for kind, items in (("nail", nails), ("skin", skins)):
         folder = os.path.join(OUT_DIR, kind)
+
+        # the clip name is part of each patch's file name, so patches cut from
+        # footage that has since been replaced would sit here unnoticed and go
+        # on feeding the color model
+        if os.path.isdir(folder):
+            old = glob.glob(os.path.join(folder, "*.png"))
+            if len(old) > 0:
+                print(f"{kind}: clearing {len(old)} patches from the previous run")
+            for path in old:
+                os.remove(path)
+
         os.makedirs(folder, exist_ok=True)
         for i, (label, patch) in enumerate(items):
             cv2.imwrite(os.path.join(folder, f"{kind}{i:02d}_{label}.png"), patch)

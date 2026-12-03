@@ -20,7 +20,9 @@ import numpy as np
 import nail_landmarks as nl
 import nail_segment as ns
 
-METHOD = "refine"
+# "unet" when nail_unet.pt is present, and it falls back to "refine" on its
+# own when the file is missing, so this stays the right default either way
+METHOD = "unet"
 FEATHER = 3.0
 
 GAIN_GLOSS = 1.45
@@ -91,11 +93,20 @@ def nail_mask(frame, hands_pts, models, method=METHOD):
     h, w = frame.shape[:2]
     whole = np.zeros((h, w), dtype=np.uint8)
 
+    places = []
+    crops = []
     for pts in hands_pts:
         for finger, tip, center, ang, samp_w in nl.nail_poses(pts):
-            crop = nl.extract_crop(frame, center, ang, samp_w)
-            patch = ns.segment(crop, models, method)
-            nl.mask_to_frame(patch, center, ang, samp_w, frame.shape, whole)
+            places.append((center, ang, samp_w))
+            crops.append(nl.extract_crop(frame, center, ang, samp_w))
+
+    # the net runs on every nail in one batch; the classical methods do not
+    patches = ns.unet_masks(crops) if method == "unet" else None
+    if patches is None:
+        patches = [ns.segment(crop, models, method) for crop in crops]
+
+    for (center, ang, samp_w), patch in zip(places, patches):
+        nl.mask_to_frame(patch, center, ang, samp_w, frame.shape, whole)
 
     return whole
 

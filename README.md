@@ -75,8 +75,14 @@ Two windows open and two files are written:
 | `nail_segment.py` | four segmentation methods inside the crop, compared side by side |
 | `nail_recolor.py` | repaints the segmented nails, writes the before/after and swatches |
 | `nail_live.py` | the live webcam demo |
+| `label_nails.py` | paints the ground-truth masks |
+| `make_crops.py` | turns labelled frames into training crops, split by clip |
+| `make_dataset_crops.py` | turns a public nail dataset into crops in the same framing |
+| `train_unet.py` | trains the small U-Net, writes nail_unet.pt |
 | `make_eval.py` | picks the evaluation frames and the condition sheet |
 | `evaluate.py` | scores every method against the labelled masks |
+| `tune_cut.py` | sweeps the network's probability cut against the held-out labels |
+| `check_masks.py` | draws the network's masks over the labels on the held-out people |
 | `probe_detect.py` | diagnostic: which frames, confidences and paddings detect a hand |
 
 ## Constants in `nail_landmarks.py`
@@ -89,7 +95,7 @@ Two windows open and two files are written:
 | `NAIL_OFFSET` | -0.10 | how far the box center sits back from the fingertip landmark |
 | `CONF` | 0.30 | MediaPipe detection threshold |
 | `PAD_FRAC` | 0.25 | border added before detection |
-| `CROP_W`, `CROP_H` | 64, 48 | output patch size; the sampled region keeps this aspect |
+| `CROP_W`, `CROP_H` | 96, 72 | output patch size; the sampled region keeps this aspect |
 
 To retune size and position, run `python tune_crop.py`, pick the best tile,
 and copy its two numbers into `NAIL_GAIN` and `NAIL_OFFSET`.
@@ -100,8 +106,9 @@ one loses the nail edge permanently.
 
 ## Segmentation
 
-`python nail_segment.py` compares four methods on one frame and writes
-`P2_masks.png`. Use `local`; the others are there for the comparison.
+`python nail_segment.py` compares the classical methods on one frame and
+writes `P2_masks.png`. Use `unet`; the others are the comparison it is
+measured against.
 
 | Method | What it uses | Result |
 | --- | --- | --- |
@@ -110,8 +117,10 @@ one loses the nail edge permanently.
 | `grab` | GrabCut from crop geometry, no color model | the reverse: good on muted, erratic on saturated |
 | `local` | Gaussian over skin sampled from this frame's own hand | right region, but the boundary is a blob |
 | `refine` | `local` seeds GrabCut, which snaps to the image's edges | the nail's actual outline |
+| `unet` | a small network trained on the hand-drawn masks | the one to use; 0.669 held-out IoU against 0.411 for `refine` |
 
-`refine` is the one to use, and what `nail_recolor.py` calls. A color model
+`refine` is the best of the classical methods, and the baseline `unet` has to
+beat. It is what `nail_recolor.py` falls back to when there are no weights. A color model
 is reliable about the middle of a nail and vague about where it ends, so on
 its own it yields a convex blob. GrabCut is the opposite: good at finding a
 boundary, bad at knowing where to look. Seeding one with the other gives the
@@ -122,7 +131,7 @@ The seed prior (`PRIOR_AXES` 0.80) is deliberately tight. The refined mask is
 allowed out to `PRIOR_OUT` 0.96, because by then the image edges are what
 stop it.
 
-Crops are 96x72 rather than 64x48. The nail is about 100 px across in a 720p
+Crops are 96x72, raised from 64x48. The nail is about 100 px across in a 720p
 frame, so a 64-wide crop was throwing away boundary detail that the mask then
 had to be upsampled from.
 
@@ -254,6 +263,97 @@ half-painted nail.
 Coverage percentages are not accuracy. A mask over the whole crop scores
 100% coverage and near-zero IoU. These numbers replace the ones quoted while
 the methods were being built.
+
+## The trained method
+
+The classical methods reach a ceiling at the cuticle: nail and skin differ by
+a weak gradient there, and a color model has nothing else to go on. A network
+sees shape and texture too.
+
+```
+pip install torch
+
+# 1. pretrain on a public dataset, keeping only the unpolished nails:
+#    variety we cannot film
+python make_dataset_crops.py <dataset_dir> crops_bare --bare 18
+python train_unet.py 25 --data crops_bare --out nail_unet_bare.pt
+
+# 2. fine-tune on our own labelled crops: the hands and camera of the demo
+python make_crops.py
+python train_unet.py --init nail_unet_bare.pt --out nail_unet.pt
+
+# 3. pick the probability cut against the held-out people, and look at it
+python tune_cut.py nail_unet.pt
+python check_masks.py
+```
+
+### The two constants that decide how the paint sits
+
+Both live in `nail_segment.py`, and both were measured rather than chosen.
+
+`UNET_CUT` (0.50) is where the network's probability becomes a mask. Lower
+it and the paint reaches further onto the white free edge and further onto
+skin; raise it and it pulls back off both. `tune_cut.py` sweeps it.
+
+`UNET_MIN_CONF` (0.80) is how sure the network must be, averaged over the
+pixels it chose, before the mask is used at all. A crop holding no nail --
+a finger seen edge on, a hand caught mid-turn -- still produces a mask, and
+that mask is a blob that lands on skin. On the held-out people, masks below
+0.80 scored 0.22 IoU and the rest scored 0.72, so the floor costs almost
+nothing and removes the worst thing the demo does. Dropping a mask is cheap
+because the live loop keeps the last few frames of each nail.
+
+The two interact: a lower cut pulls in uncertain pixels, which drags the
+mask's mean confidence down and makes the floor reject it. `tune_cut.py`
+sweeps them together through the same function the demo calls.
+
+Either stage works alone. Training only on our own crops is a few hundred
+patches from four hands. Training only on the public set never sees our
+camera. Both, in that order, is the version to report, and the three-way
+comparison is a result rather than an extra experiment.
+
+Then `unet` appears alongside the other methods: press `t` in the live loop,
+or set `METHOD = "unet"` in `nail_recolor.py`. Without `nail_unet.pt` it
+falls back to `refine`, so nothing breaks if the weights are absent.
+
+The crop is what makes this small enough to train in an evening. The network
+never searches an image: every input is one upright nail at a known scale, so
+a few hundred crops are enough, where full-frame segmentation would need
+thousands of images. The net runs on every nail of a hand in one batch.
+
+### Matching the framing
+
+A public dataset cannot be dropped straight into training, because the model
+runs on upright nail patches at a known scale and dataset images are whole
+photos. `make_dataset_crops.py` cuts each labelled polygon the way a landmark
+crop is cut, using `cv2.minAreaRect` for the centre, angle and size. It reads
+either Roboflow export that carries polygons: YOLO segmentation (.txt per
+image) or COCO Segmentation (`_annotations.coco.json` per split), picking
+whichever it finds.
+
+Do not export oriented bounding boxes. They give a rotated rectangle per
+nail, which is the shape the whole project is trying to get away from.
+
+The scale is matched by measurement rather than guesswork. In our own crops
+the nail spans 0.74 of the frame, so each dataset polygon is scaled to span
+the same; the crops it writes measure 0.75 by 0.73, which is the same
+distribution the model meets at inference.
+
+Dataset polygons carry no tip-to-cuticle direction, while a landmark crop
+always points the fingertip one way, so every nail is written twice, once
+each way round.
+
+### Splitting honestly
+
+`make_crops.py` splits by clip, not by frame. Frames from one clip are near
+duplicates, so a frame split would put almost the same picture in both halves
+and the validation score would be a lie. `VAL_CLIPS` names the held-out
+clips, and the number worth reporting is what the model scores on a hand it
+has never seen.
+
+For the same reason, quote the `unet` column of `evaluate.py` only for the
+clips in `VAL_CLIPS`. The per-clip table has them; the overall average
+includes clips the model trained on and flatters it.
 
 ## If nothing is detected
 

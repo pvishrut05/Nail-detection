@@ -11,3 +11,22 @@ hand_landmarker.task
 data/
 runs/
 *.pt
+
+# crop sets, rebuilt by make_crops.py and make_dataset_crops.py
+crops/
+crops_pre/
+crops_bare/
+
+# figures and recordings the demo scripts write
+P1_*.png
+P2_*.png
+P3_*.png
+crop_0_*.png
+compare_live.png
+demo.mp4
+live_test.mp4
+
+# frames and scores are regenerated; eval/masks is the hand labelling, so it stays
+eval/frames/
+eval/results.csv
+eval/results.md
